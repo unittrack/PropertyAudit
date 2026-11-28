@@ -1367,8 +1367,19 @@ window.PA_CONFIG = {
       'too-many-requests': 'resource-exhausted', 'user-token-expired': 'unauthenticated', 'requires-recent-login': 'unauthenticated',
       'email-already-in-use': 'already-exists', 'weak-password': 'invalid-argument', 'invalid-email': 'invalid-argument',
     };
+    // Firebase set-up problems: say exactly what to fix in the Firebase console
+    const SETUP = {
+      'operation-not-allowed': 'Email/Password sign-in is not enabled. Firebase console → Authentication → Sign-in method → Email/Password → Enable → Save.',
+      'configuration-not-found': 'Firebase Authentication is not set up yet. Firebase console → Authentication → Get started, then enable Email/Password.',
+      'admin-restricted-operation': 'New accounts are blocked in Firebase. Authentication → Settings → User actions → allow account creation.',
+      'unauthorized-domain': 'This website address is not authorised. Firebase console → Authentication → Settings → Authorised domains → add it.',
+      'api-key-not-valid.-please-pass-a-valid-api-key.': 'The Firebase API key in the app is not valid for this project.',
+    };
+    if (SETUP[raw]) { const o = new PAError('failed-precondition', SETUP[raw] + ' [' + raw + ']'); o.cause = e; return o; }
+    if (/database \(default\) does not exist|database.*not.*exist/i.test(e.message || '')) { const o = new PAError('failed-precondition', 'The Firestore database has not been created. Firebase console → Firestore Database → Create database (Mumbai, production mode).'); o.cause = e; return o; }
     const code = map[raw] || (e instanceof TypeError && /fetch|network/i.test(e.message) ? 'network' : 'internal');
-    const msg = code === 'internal' ? MESSAGES.internal : (e.message && raw && !/^Firebase:/.test(e.message) ? e.message : MESSAGES[code]);
+    let msg = code === 'internal' ? MESSAGES.internal : (e.message && raw && !/^Firebase:/.test(e.message) ? e.message : MESSAGES[code]);
+    if (code === 'internal' && (raw || e.message)) msg += ' [' + (raw || String(e.message).slice(0, 120)) + ']';   // shown so problems can be diagnosed from a screenshot
     const out = new PAError(code, msg); out.cause = e; return out;
   }
   function userMessage(e) { const n = normalize(e); return n.message || MESSAGES[n.code] || MESSAGES.internal; }
@@ -3201,6 +3212,10 @@ window.PA_CONFIG = {
   const base = { jobs: {}, fin: {} };
 
   function plain(d) { return JSON.parse(JSON.stringify(d)); }         // drops undefined (Firestore rejects it)
+  /** Checklist templates are large nested documents; store them as one JSON string so Firestore
+   *  does not try to index thousands of nested values (works without deploying index settings). */
+  function packTemplate(t) { const d = plain(t); return { id: d.id, name: d.name || '', version: d.version || 1, active: d.active !== false, updatedAt: d.updatedAt || Date.now(), json: JSON.stringify(d) }; }
+  function unpack(name, data) { if (name === 'templates' && typeof data.json === 'string') { try { return Object.assign(JSON.parse(data.json), { id: data.id }); } catch (e) { return data; } } return data; }
   function withTimeout(p, msg) {
     let t; const to = new Promise(function (_, rej) { t = setTimeout(function () { rej(new PAError('network', msg || 'The server did not answer in time. Check your connection — nothing is lost; it will be retried.')); }, WRITE_TIMEOUT); });
     return Promise.race([p, to]).finally(function () { clearTimeout(t); });
@@ -3232,7 +3247,7 @@ window.PA_CONFIG = {
         snap.docChanges().forEach(function (ch) {
           const id = ch.doc.id, data = ch.type === 'removed' ? null : Object.assign({ id: id }, ch.doc.data());
           if (kind === 'jobs' || kind === 'fin') { const store = kind === 'jobs' ? base.jobs : base.fin; if (data) store[id] = data; else delete store[id]; mergeJob(id); touched.add('jobs'); }
-          else { if (data) E.set(name, data); else E.del(name, id); touched.add(name); }
+          else { if (data) E.set(name, unpack(name, data)); else E.del(name, id); touched.add(name); }
         });
         if (first) { first = false; resolve(); }
         else if (touched.size && !snap.metadata.hasPendingWrites) E.emitChanged(Array.from(touched), 'firebase');
@@ -3318,7 +3333,7 @@ window.PA_CONFIG = {
           delete d.paymentSummary;
           ops.push({ name: 'jobs', id: d.id, data: d });
           if (hasFin) ops.push({ name: 'jobFinance', id: d.id, data: Object.assign({ id: d.id, updatedAt: d.updatedAt || Date.now() }, fin) });
-        } else ops.push({ name: w.col, id: d.id, data: d });
+        } else ops.push({ name: w.col, id: d.id, data: w.col === 'templates' ? packTemplate(d) : d });
       });
       for (let i = 0; i < ops.length; i += 450) {
         const batch = F.fs.writeBatch(fs);
@@ -3394,7 +3409,7 @@ window.PA_CONFIG = {
       }
       const b2 = F.fs.writeBatch(fs);
       b2.set(ref('settings', 'permissions'), { id: 'permissions', matrix: D.sanitizeMatrix(D.DEFAULT_PERMISSIONS), createdAt: t, updatedAt: t });
-      b2.set(ref('templates', PA.DEFAULT_TEMPLATE.id), Object.assign(plain(PA.DEFAULT_TEMPLATE), { system: true, createdAt: t, updatedAt: t }));
+      b2.set(ref('templates', PA.DEFAULT_TEMPLATE.id), packTemplate(Object.assign(plain(PA.DEFAULT_TEMPLATE), { system: true, createdAt: t, updatedAt: t })));
       if (d.alsoInspector) b2.set(ref('inspectors', user.uid), { id: user.uid, uid: user.uid, name: me.name, phone: me.phone, email: email, serviceAreas: (general.serviceAreas || []).slice(),
         workingDays: [0, 1, 2, 3, 4, 5, 6], workStart: '08:00', workEnd: '20:00', active: true, experienceYears: Number(d.experienceYears) || 0, certifications: D.clean(d.qualifications, 200), createdAt: t, updatedAt: t });
       b2.set(ref('auditLogs', D.genId('AUD')), { actorUid: user.uid, actorRole: 'superAdmin', action: 'system.setup', target: 'settings/general', details: {}, at: t, createdAt: t });
@@ -3410,7 +3425,7 @@ window.PA_CONFIG = {
           base.jobs[id] = Object.assign({ id: id }, s.data());
           try { const f = await F.fs.getDoc(ref('jobFinance', id)); if (f.exists()) base.fin[id] = Object.assign({ id: id }, f.data()); } catch (e) { /* no payment rights */ }
           mergeJob(id);
-        } else E.set(name, Object.assign({ id: s.id }, s.data()));
+        } else E.set(name, unpack(name, Object.assign({ id: s.id }, s.data())));
       } catch (e) { PA.log.warn('firestore.fetch', { col: name, code: e.code }); }
     },
     async fetchResponses(inspectionId) {
